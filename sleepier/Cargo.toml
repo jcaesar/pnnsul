@@ -1,0 +1,9 @@
+[package]
+name = "sleepier"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rustix = { version = "1", features = ["event"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
