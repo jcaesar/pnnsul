@@ -1,0 +1,165 @@
+use std::{fs, time::{Duration, Instant}};
+
+use wayland_client::{
+    Connection, Dispatch, QueueHandle,
+    globals::{registry_queue_init, GlobalListContents},
+    protocol::{wl_registry, wl_seat},
+};
+use wayland_protocols::ext::idle_notify::v1::client::{
+    ext_idle_notification_v1::{self as notif, ExtIdleNotificationV1},
+    ext_idle_notifier_v1::{self as notifier, ExtIdleNotifierV1},
+};
+
+const IDLE_TIMEOUT_SECS: u32 = 150;
+const SLEEP_THRESHOLD: f64 = IDLE_TIMEOUT_SECS as f64 / 60.0;
+const DEBOUNCE: Duration = Duration::from_secs(240);
+
+#[derive(Default)]
+struct State {
+    last_suspend: Option<Instant>,
+}
+
+impl Dispatch<ExtIdleNotifierV1, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ExtIdleNotifierV1,
+        _event: notifier::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ExtIdleNotificationV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _proxy: &ExtIdleNotificationV1,
+        event: notif::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        match event {
+            notif::Event::Idled {} => on_idle(state),
+            notif::Event::Resumed {} => {
+                state.last_suspend = None;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_seat::WlSeat,
+        _event: wl_seat::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
+    fn event(
+        _state: &mut Self,
+        _registry: &wl_registry::WlRegistry,
+        _event: wl_registry::Event,
+        _globals: &GlobalListContents,
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+fn is_charging() -> bool {
+    let Ok(entries) = fs::read_dir("/sys/class/power_supply") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            let path = entry.path().join("online");
+            if fs::read_to_string(&path).map(|s| s.trim() == "1").unwrap_or(false) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn battery_fraction() -> f64 {
+    let Ok(entries) = fs::read_dir("/sys/class/power_supply") else {
+        return 1.0;
+    };
+    for entry in entries.flatten() {
+        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            let path = entry.path().join("capacity");
+            if let Ok(s) = fs::read_to_string(&path) {
+                if let Ok(pct) = s.trim().parse::<u8>() {
+                    return (pct as f64) / 100.0;
+                }
+            }
+        }
+    }
+    1.0
+}
+
+fn suspend() -> std::process::ExitStatus {
+    std::process::Command::new("loginctl").arg("suspend").status().expect("loginctl suspend failed")
+}
+
+fn on_idle(state: &mut State) {
+    if is_charging() {
+        eprintln!("charging; not suspending");
+        return;
+    }
+    let batt = battery_fraction();
+    eprintln!("idle, batt={batt:.3} threshold={SLEEP_THRESHOLD:.3}");
+    if batt > SLEEP_THRESHOLD {
+        return;
+    }
+    if state.last_suspend.is_some_and(|t| t.elapsed() < DEBOUNCE) {
+        eprintln!("within debounce window; not suspending");
+        return;
+    }
+    eprintln!("suspending due to low battery and idle");
+    let status = suspend();
+    if status.success() {
+        state.last_suspend = Some(Instant::now());
+    } else {
+        eprintln!("loginctl suspend exited with {status}");
+    }
+}
+
+fn main() {
+    let mut state = State::default();
+    let conn = Connection::connect_to_env()
+        .expect("could not connect to the Wayland compositor (is WAYLAND_DISPLAY set?)");
+    let (globals, mut queue) =
+        registry_queue_init::<State>(&conn).expect("failed to initialize the Wayland registry");
+    let qh = queue.handle();
+
+    let seat: wl_seat::WlSeat = globals
+        .bind::<wl_seat::WlSeat, State, ()>(&qh, 1..=1, ())
+        .expect("compositor advertises no wl_seat");
+    let notifier: ExtIdleNotifierV1 = globals
+        .bind::<ExtIdleNotifierV1, State, ()>(&qh, 1..=1, ())
+        .expect("compositor does not support ext_idle_notify_v1 (sway/niri only)");
+
+    // Register a 150-second idle timeout, the same call swayidle's
+    // register_timeout() makes.
+    notifier.get_idle_notification(
+        IDLE_TIMEOUT_SECS * 1000,
+        &seat,
+        &qh,
+        (),
+    );
+
+    loop {
+        queue
+            .blocking_dispatch(&mut state)
+            .expect("failed to dispatch Wayland events");
+    }
+}

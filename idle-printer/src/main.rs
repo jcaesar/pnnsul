@@ -1,5 +1,5 @@
 use wayland_client::{
-    Connection, Dispatch, Proxy, QueueHandle,
+    Connection, Dispatch, QueueHandle,
     globals::{registry_queue_init, GlobalListContents},
     protocol::{wl_registry, wl_seat},
 };
@@ -21,7 +21,8 @@ impl Dispatch<ExtIdleNotifierV1, ()> for State {
         _conn: &Connection,
         _qhandle: &QueueHandle<Self>,
     ) {
-        // The manager's `new_idle_notification` event installs the listener; nothing to do here.
+        // The manager advertises no events; the notification object is obtained
+        // directly from `get_idle_notification`. Nothing to do here.
     }
 }
 
