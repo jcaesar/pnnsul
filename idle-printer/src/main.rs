@@ -1,106 +1,91 @@
-use std::cell::Cell;
-use std::mem::ManuallyDrop;
-
-use wayland_client::backend::ObjectId;
 use wayland_client::{
-    globals::Queryable, EventQueue, WlGlobal, WlRegistry, WlSeat,
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle,
+    globals::{registry_queue_init, GlobalListContents},
+    protocol::{wl_registry, wl_seat},
 };
 use wayland_protocols::ext::idle_notify::v1::client::{
-    ext_idle_notification_v1::ExtIdleNotificationV1,
-    ext_idle_notify_manager_v1::{
-        ExtIdleNotifyManagerV1, ExtIdleNotifyManagerV1Listener,
-    },
+    ext_idle_notification_v1::{self as notif, ExtIdleNotificationV1},
+    ext_idle_notifier_v1::{self as notifier, ExtIdleNotifierV1},
 };
 
-struct State {
-    seat: WlSeat,
-    manager: ExtIdleNotifyManagerV1,
-    pending_seat: ManuallyDrop<ExtIdleNotificationV1>,
+const TIMEOUT_MS: u32 = 60_000;
+
+struct State;
+
+impl Dispatch<ExtIdleNotifierV1, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ExtIdleNotifierV1,
+        _event: notifier::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        // The manager's `new_idle_notification` event installs the listener; nothing to do here.
+    }
 }
 
-impl WlRegistryListener for State {
-    fn global(
-        &mut self,
-        _display: &wayland_client::Display,
-        global: WlGlobal,
-        _interface: String,
-        _version: u32,
-        _name: ObjectId,
+impl Dispatch<ExtIdleNotificationV1, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ExtIdleNotificationV1,
+        event: notif::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
     ) {
-        let qh = self.queue_handle();
-        if self.seat.is_none() && global.interface_name() == "wl_seat" {
-            self.seat = Some(global.bind(1, &qh, ())
-                .expect("failed to bind wl_seat"));
-        }
-        if self.manager.is_none()
-            && global.interface_name() == "ext_idle_notify_manager_v1"
-        {
-            self.manager = Some(
-                global
-                    .bind(
-                        1,
-                        &qh,
-                        ManagerUdata {
-                            queue: self.queue_handle().clone(),
-                            pending: Cell::default(),
-                        },
-                    )
-                    .expect("failed to bind ext_idle_notify_manager_v1"),
-            );
+        match event {
+            notif::Event::Idled {} => println!("idle for 60 seconds"),
+            notif::Event::Resumed {} => println!("active"),
+            notif::Event::Destroy {} => {}
         }
     }
-
-    fn global_remove(&mut self, _display: &wayland_client::Display, _global: WlGlobal) {}
 }
 
-#[derive(Clone)]
-struct ManagerUdata {
-    queue: wayland_client::QueueHandle<()>,
-    pending: Cell<Option<ExtIdleNotificationV1>>,
+impl Dispatch<wl_seat::WlSeat, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_seat::WlSeat,
+        _event: wl_seat::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+    }
 }
 
-impl ExtIdleNotifyManagerV1Listener for ManagerUdata {
-    fn new_idle_notification(&mut self, _manager: &ExtIdleNotifyManagerV1, notification: ExtIdleNotificationV1) {
-        self.pending.set(Some(notification));
-        self.queue.prepare_read().expect("failed to prepare read");
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
+    fn event(
+        _state: &mut Self,
+        _registry: &wl_registry::WlRegistry,
+        _event: wl_registry::Event,
+        _globals: &GlobalListContents,
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        // Seat/manager are bound at startup; nothing to do on dynamic registry changes.
     }
 }
 
 fn main() {
-    let display = wayland_client::Display::connect().expect("failed to connect to wayland display");
-    let mut queue: EventQueue<State> = EventQueue::new();
+    let conn = Connection::connect_to_env()
+        .expect("could not connect to the Wayland compositor (is WAYLAND_DISPLAY set?)");
+    let (globals, mut queue) =
+        registry_queue_init::<State>(&conn).expect("failed to initialize the Wayland registry");
+    let qh = queue.handle();
 
-    let state = &mut queue;
-    state.insert(|state: &mut State| {
-        let qh = state.queue_handle();
-        // Bind both globals in one registry round-trip.
-        let (seat, manager) = registry_bind(&display, &qh, ())
-            .expect("compositor lacks wl_seat or ext_idle_notify_manager_v1");
-        state.seat = seat;
-        state.manager = manager;
-        (seat, manager)
-    });
-    let (seat, manager) = state.take().expect("missing seat/manager");
+    let seat: wl_seat::WlSeat = globals
+        .bind::<wl_seat::WlSeat, State, ()>(&qh, 1..=1, ())
+        .expect("compositor advertises no wl_seat");
+    let notifier: ExtIdleNotifierV1 = globals
+        .bind::<ExtIdleNotifierV1, State, ()>(&qh, 1..=ExtIdleNotifierV1::interface.version, ())
+        .expect("compositor does not support ext_idle_notify_v1 (sway/niri only)");
 
-    // Register a 60 second idle timeout.
-    let notification = manager.get_idle_notification(60_000, &seat, &queue, ());
-    println!("registered 60s idle timeout");
+    // Register a 60-second idle timeout, the same call swayidle's
+    // register_timeout() makes.
+    notifier.get_idle_notification(TIMEOUT_MS, &seat, &qh, ());
 
     loop {
-        queue
-            .blocking_dispatch::<()>(
-                &mut (),
-            )
-            .expect("failed to dispatch");
-        let event = queue.prepare_read().expect("failed to prepare read").wait(None);
-        match event {
-            Event::Idled => {
-                println!("idle for 60 seconds");
-            }
-            Event::Resumed => {
-                println!("active");
-            }
-            _ => {}
-        }
+        queue.blocking_dispatch(&mut State).expect("failed to dispatch Wayland events");
     }
 }
