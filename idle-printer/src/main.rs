@@ -1,5 +1,5 @@
 use wayland_client::{
-    Connection, Dispatch, EventQueue, Proxy, QueueHandle,
+    Connection, Dispatch, Proxy, QueueHandle,
     globals::{registry_queue_init, GlobalListContents},
     protocol::{wl_registry, wl_seat},
 };
@@ -37,7 +37,7 @@ impl Dispatch<ExtIdleNotificationV1, ()> for State {
         match event {
             notif::Event::Idled {} => println!("idle for 60 seconds"),
             notif::Event::Resumed {} => println!("active"),
-            notif::Event::Destroy {} => {}
+            _ => {}
         }
     }
 }
@@ -78,7 +78,7 @@ fn main() {
         .bind::<wl_seat::WlSeat, State, ()>(&qh, 1..=1, ())
         .expect("compositor advertises no wl_seat");
     let notifier: ExtIdleNotifierV1 = globals
-        .bind::<ExtIdleNotifierV1, State, ()>(&qh, 1..=ExtIdleNotifierV1::interface.version, ())
+        .bind::<ExtIdleNotifierV1, State, ()>(&qh, 1..=1, ())
         .expect("compositor does not support ext_idle_notify_v1 (sway/niri only)");
 
     // Register a 60-second idle timeout, the same call swayidle's
