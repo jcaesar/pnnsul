@@ -12,8 +12,32 @@ use wayland_protocols::ext::idle_notify::v1::client::{
     ext_idle_notifier_v1::{self as notifier, ExtIdleNotifierV1},
 };
 
-const IDLE_TIMEOUT_SECS: u32 = 150;
-const DEBOUNCE: Duration = Duration::from_secs(240);
+struct Settings {
+    idle_timeout: Duration,
+    debounce: Duration,
+    threshold_divisor: f64,
+    poll_interval: Duration,
+}
+
+fn env_secs(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default)
+}
+
+fn load_settings() -> Settings {
+    let threshold_divisor = std::env::var("SLEEPIER_THRESHOLD_DIVISOR")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .unwrap_or(6000.0);
+    Settings {
+        idle_timeout: Duration::from_secs(env_secs("SLEEPIER_IDLE_TIMEOUT_SECS", 150)),
+        debounce: Duration::from_secs(env_secs("SLEEPIER_DEBOUNCE_SECS", 240)),
+        threshold_divisor,
+        poll_interval: Duration::from_secs(env_secs("SLEEPIER_POLL_INTERVAL_SECS", 60)),
+    }
+}
 
 #[derive(Default)]
 struct State {
@@ -21,6 +45,7 @@ struct State {
     idle_since: Option<Instant>,
     bat_paths: Vec<std::path::PathBuf>,
     ac_paths: Vec<std::path::PathBuf>,
+    idle_timeout: Duration,
 }
 
 impl Dispatch<ExtIdleNotifierV1, ()> for State {
@@ -47,9 +72,7 @@ impl Dispatch<ExtIdleNotificationV1, ()> for State {
         match event {
             notif::Event::Idled {} => {
                 let now = Instant::now();
-                let idle_since = now
-                    .checked_sub(Duration::from_secs(IDLE_TIMEOUT_SECS.into()))
-                    .unwrap_or(now);
+                let idle_since = now.checked_sub(state.idle_timeout).unwrap_or(now);
                 state.idle_since = Some(idle_since);
             }
             notif::Event::Resumed {} => {
@@ -115,13 +138,13 @@ fn suspend() -> std::process::ExitStatus {
         .expect("systemctl suspend failed")
 }
 
-fn idle_poll(state: &mut State) {
+fn idle_poll(state: &mut State, settings: &Settings) {
     let Some(idle_since) = state.idle_since else {
         return;
     };
     let batt = battery_fraction(&state.bat_paths);
     let idle_secs = idle_since.elapsed().as_secs_f64();
-    let threshold = idle_secs / 6000.0;
+    let threshold = idle_secs / settings.threshold_divisor;
     eprintln!("idle, batt={batt:.3} threshold={threshold:.3}");
     if batt > threshold {
         return;
@@ -130,7 +153,7 @@ fn idle_poll(state: &mut State) {
         eprintln!("charging; not suspending");
         return;
     }
-    if state.last_suspend.is_some_and(|t| t.elapsed() < DEBOUNCE) {
+    if state.last_suspend.is_some_and(|t| t.elapsed() < settings.debounce) {
         eprintln!("within debounce window; not suspending");
         return;
     }
@@ -144,7 +167,9 @@ fn idle_poll(state: &mut State) {
 }
 
 fn main() {
+    let settings = load_settings();
     let mut state = State::default();
+    state.idle_timeout = settings.idle_timeout;
     let power_supply = fs::read_dir("/sys/class/power_supply")
         .expect("Cannot enumerate power devices in /sys/class/power_supply")
         .flatten()
@@ -174,15 +199,17 @@ fn main() {
         .bind::<ExtIdleNotifierV1, State, ()>(&qh, 1..=1, ())
         .expect("compositor does not support ext_idle_notify_v1 (sway/niri only)");
 
-    // Register a 150-second idle timeout, the same call swayidle's
+    // Register the idle timeout, the same call swayidle's
     // register_timeout() makes.
-    notifier.get_idle_notification(IDLE_TIMEOUT_SECS * 1000, &seat, &qh, ());
+    let timeout_ms: u32 = u32::try_from(settings.idle_timeout.as_secs() as u64 * 1000)
+        .expect("SLEEPIER_IDLE_TIMEOUT_SECS too large for the idle-notify protocol");
+    notifier.get_idle_notification(timeout_ms, &seat, &qh, ());
 
     // The Idled event fires only once per idle period, but charging state
     // and battery can change while we're idle (e.g. plugged in and out),
-    // so poll every 60s instead of reacting only to Idled/Resumed.
+    // so poll periodically instead of reacting only to Idled/Resumed.
     let poll_timeout = rustix::event::Timespec {
-        tv_sec: 60,
+        tv_sec: settings.poll_interval.as_secs() as i64,
         tv_nsec: 0,
     };
     loop {
@@ -204,7 +231,7 @@ fn main() {
             Ok(0) => {
                 // Timeout: no Wayland events, run the periodic idle check.
                 drop(guard);
-                idle_poll(&mut state);
+                idle_poll(&mut state, &settings);
             }
             Ok(_) => {
                 guard
