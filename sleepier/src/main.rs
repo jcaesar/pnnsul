@@ -115,10 +115,6 @@ fn suspend() -> std::process::ExitStatus {
 }
 
 fn on_idle(state: &mut State) {
-    if is_charging(&state.ac_paths) {
-        eprintln!("charging; not suspending");
-        return;
-    }
     let batt = battery_fraction(&state.bat_paths);
     let idle_secs = state
         .idle_since
@@ -127,6 +123,10 @@ fn on_idle(state: &mut State) {
     let threshold = idle_secs / 6000.0;
     eprintln!("idle, batt={batt:.3} threshold={threshold:.3}");
     if batt > threshold {
+        return;
+    }
+    if is_charging(&state.ac_paths) {
+        eprintln!("charging; not suspending");
         return;
     }
     if state.last_suspend.is_some_and(|t| t.elapsed() < DEBOUNCE) {
