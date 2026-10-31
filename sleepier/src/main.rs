@@ -232,7 +232,8 @@ fn main() {
             &conn_fd,
             rustix::event::PollFlags::IN,
         )];
-        let rc = rustix::event::poll(&mut fds, Some(&poll_timeout));
+        let poll_timeout = state.idle_since.is_some().then_some(&poll_timeout);
+        let rc = rustix::event::poll(&mut fds, poll_timeout);
         match rc {
             Ok(0) => {
                 // Timeout: no Wayland events, run the periodic idle check.
