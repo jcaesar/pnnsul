@@ -1,10 +1,10 @@
 use std::{fs, time::{Duration, Instant}};
-
 use wayland_client::{
     Connection, Dispatch, QueueHandle,
     globals::{registry_queue_init, GlobalListContents},
     protocol::{wl_registry, wl_seat},
 };
+use wayland_client::backend::ReadEventsGuard;
 use wayland_protocols::ext::idle_notify::v1::client::{
     ext_idle_notification_v1::{self as notif, ExtIdleNotificationV1},
     ext_idle_notifier_v1::{self as notifier, ExtIdleNotifierV1},
@@ -17,6 +17,7 @@ const DEBOUNCE: Duration = Duration::from_secs(240);
 #[derive(Default)]
 struct State {
     last_suspend: Option<Instant>,
+    is_idle: bool,
     power_supply_paths: Vec<std::path::PathBuf>,
 }
 
@@ -42,8 +43,9 @@ impl Dispatch<ExtIdleNotificationV1, ()> for State {
         _qhandle: &QueueHandle<Self>,
     ) {
         match event {
-            notif::Event::Idled {} => on_idle(state),
+            notif::Event::Idled {} => state.is_idle = true,
             notif::Event::Resumed {} => {
+                state.is_idle = false;
                 state.last_suspend = None;
             }
             _ => {}
@@ -160,9 +162,45 @@ fn main() {
         (),
     );
 
+    // The Idled event fires only once per idle period, but charging state
+    // and battery can change while we're idle (e.g. plugged in and out),
+    // so poll every 60s instead of reacting only to Idled/Resumed.
+    let poll_timeout_ms: libc::c_int = 60_000;
     loop {
         queue
-            .blocking_dispatch(&mut state)
+            .dispatch_pending(&mut state)
             .expect("failed to dispatch Wayland events");
+        queue.flush().expect("failed to flush the Wayland socket");
+
+        let Some(guard) = queue.prepare_read() else {
+            continue;
+        };
+        let mut fds = [libc::pollfd {
+            fd: guard.connection_fd().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 1, poll_timeout_ms) };
+        match rc {
+            0 => {
+                // Timeout: no Wayland events, run the periodic idle check.
+                drop(guard);
+                if state.is_idle {
+                    on_idle(&mut state);
+                }
+            }
+            _ if rc > 0 => {
+                guard
+                    .read()
+                    .map_err(|e| e.to_string())
+                    .expect("failed to read from the Wayland socket");
+            }
+            _ => {
+                let e = std::io::Error::last_os_error();
+                if e.kind() != std::io::ErrorKind::Interrupted {
+                    eprintln!("poll failed: {e}");
+                }
+            }
+        }
     }
 }
