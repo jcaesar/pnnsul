@@ -1,8 +1,11 @@
-use std::{fs, time::{Duration, Instant}};
+use std::{
+    fs,
+    time::{Duration, Instant},
+};
 use wayland_client::{
-    Connection, Dispatch, QueueHandle,
     globals::{registry_queue_init, GlobalListContents},
     protocol::{wl_registry, wl_seat},
+    Connection, Dispatch, QueueHandle,
 };
 use wayland_protocols::ext::idle_notify::v1::client::{
     ext_idle_notification_v1::{self as notif, ExtIdleNotificationV1},
@@ -17,7 +20,8 @@ struct State {
     last_suspend: Option<Instant>,
     is_idle: bool,
     idle_since: Option<Instant>,
-    power_supply_paths: Vec<std::path::PathBuf>,
+    bat_paths: Vec<std::path::PathBuf>,
+    ac_paths: Vec<std::path::PathBuf>,
 }
 
 impl Dispatch<ExtIdleNotifierV1, ()> for State {
@@ -81,9 +85,11 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
 }
 
 fn is_charging(paths: &[std::path::PathBuf]) -> bool {
-    for base in paths {
-        let path = base.join("online");
-        if fs::read_to_string(&path).map(|s| s.trim() == "1").unwrap_or(false) {
+    for path in paths {
+        if fs::read_to_string(&path)
+            .map(|s| s.trim() == "1")
+            .unwrap_or(false)
+        {
             return true;
         }
     }
@@ -91,8 +97,7 @@ fn is_charging(paths: &[std::path::PathBuf]) -> bool {
 }
 
 fn battery_fraction(paths: &[std::path::PathBuf]) -> f64 {
-    for base in paths {
-        let path = base.join("capacity");
+    for path in paths {
         if let Ok(s) = fs::read_to_string(&path) {
             if let Ok(pct) = s.trim().parse::<u8>() {
                 return (pct as f64) / 100.0;
@@ -103,15 +108,18 @@ fn battery_fraction(paths: &[std::path::PathBuf]) -> f64 {
 }
 
 fn suspend() -> std::process::ExitStatus {
-    std::process::Command::new("systemctl").arg("suspend").status().expect("systemctl suspend failed")
+    std::process::Command::new("systemctl")
+        .arg("suspend")
+        .status()
+        .expect("systemctl suspend failed")
 }
 
 fn on_idle(state: &mut State) {
-    if is_charging(&state.power_supply_paths) {
+    if is_charging(&state.ac_paths) {
         eprintln!("charging; not suspending");
         return;
     }
-    let batt = battery_fraction(&state.power_supply_paths);
+    let batt = battery_fraction(&state.bat_paths);
     let idle_secs = state
         .idle_since
         .map(|t| t.elapsed().as_secs_f64())
@@ -136,18 +144,22 @@ fn on_idle(state: &mut State) {
 
 fn main() {
     let mut state = State::default();
-    if let Ok(entries) = fs::read_dir("/sys/class/power_supply") {
-        state.power_supply_paths = entries
-            .flatten()
-            .filter_map(|e| {
-                if e.file_type().ok().map(|t| t.is_dir()).unwrap_or(false) {
-                    Some(e.path())
-                } else {
-                    None
-                }
-            })
-            .collect();
+    let power_supply = fs::read_dir("/sys/class/power_supply")
+        .expect("Cannot enumerate power devices in /sys/class/power_supply")
+        .flatten()
+        .filter(|e| e.file_type().ok().map(|t| t.is_dir()).unwrap_or(false))
+        .map(|e| e.path());
+    for p in power_supply {
+        let ac = p.join("online");
+        if ac.is_file() {
+            state.ac_paths.push(ac);
+        }
+        let bat = p.join("capacity");
+        if bat.is_file() {
+            state.bat_paths.push(bat);
+        }
     }
+
     let conn = Connection::connect_to_env()
         .expect("could not connect to the Wayland compositor (is WAYLAND_DISPLAY set?)");
     let (globals, mut queue) =
@@ -163,12 +175,7 @@ fn main() {
 
     // Register a 150-second idle timeout, the same call swayidle's
     // register_timeout() makes.
-    notifier.get_idle_notification(
-        IDLE_TIMEOUT_SECS * 1000,
-        &seat,
-        &qh,
-        (),
-    );
+    notifier.get_idle_notification(IDLE_TIMEOUT_SECS * 1000, &seat, &qh, ());
 
     // The Idled event fires only once per idle period, but charging state
     // and battery can change while we're idle (e.g. plugged in and out),
