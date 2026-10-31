@@ -11,12 +11,13 @@ use wayland_protocols::ext::idle_notify::v1::client::{
 };
 
 const IDLE_TIMEOUT_SECS: u32 = 150;
-const SLEEP_THRESHOLD: f64 = IDLE_TIMEOUT_SECS as f64 / 60.0;
+const SLEEP_THRESHOLD: f64 = IDLE_TIMEOUT_SECS as f64 / 6000.0;
 const DEBOUNCE: Duration = Duration::from_secs(240);
 
 #[derive(Default)]
 struct State {
     last_suspend: Option<Instant>,
+    power_supply_paths: Vec<std::path::PathBuf>,
 }
 
 impl Dispatch<ExtIdleNotifierV1, ()> for State {
@@ -74,32 +75,22 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
     }
 }
 
-fn is_charging() -> bool {
-    let Ok(entries) = fs::read_dir("/sys/class/power_supply") else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-            let path = entry.path().join("online");
-            if fs::read_to_string(&path).map(|s| s.trim() == "1").unwrap_or(false) {
-                return true;
-            }
+fn is_charging(paths: &[std::path::PathBuf]) -> bool {
+    for base in paths {
+        let path = base.join("online");
+        if fs::read_to_string(&path).map(|s| s.trim() == "1").unwrap_or(false) {
+            return true;
         }
     }
     false
 }
 
-fn battery_fraction() -> f64 {
-    let Ok(entries) = fs::read_dir("/sys/class/power_supply") else {
-        return 1.0;
-    };
-    for entry in entries.flatten() {
-        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-            let path = entry.path().join("capacity");
-            if let Ok(s) = fs::read_to_string(&path) {
-                if let Ok(pct) = s.trim().parse::<u8>() {
-                    return (pct as f64) / 100.0;
-                }
+fn battery_fraction(paths: &[std::path::PathBuf]) -> f64 {
+    for base in paths {
+        let path = base.join("capacity");
+        if let Ok(s) = fs::read_to_string(&path) {
+            if let Ok(pct) = s.trim().parse::<u8>() {
+                return (pct as f64) / 100.0;
             }
         }
     }
@@ -107,15 +98,15 @@ fn battery_fraction() -> f64 {
 }
 
 fn suspend() -> std::process::ExitStatus {
-    std::process::Command::new("loginctl").arg("suspend").status().expect("loginctl suspend failed")
+    std::process::Command::new("systemctl").arg("suspend").status().expect("systemctl suspend failed")
 }
 
 fn on_idle(state: &mut State) {
-    if is_charging() {
+    if is_charging(&state.power_supply_paths) {
         eprintln!("charging; not suspending");
         return;
     }
-    let batt = battery_fraction();
+    let batt = battery_fraction(&state.power_supply_paths);
     eprintln!("idle, batt={batt:.3} threshold={SLEEP_THRESHOLD:.3}");
     if batt > SLEEP_THRESHOLD {
         return;
@@ -129,12 +120,24 @@ fn on_idle(state: &mut State) {
     if status.success() {
         state.last_suspend = Some(Instant::now());
     } else {
-        eprintln!("loginctl suspend exited with {status}");
+        eprintln!("systemctl suspend exited with {status}");
     }
 }
 
 fn main() {
     let mut state = State::default();
+    if let Ok(entries) = fs::read_dir("/sys/class/power_supply") {
+        state.power_supply_paths = entries
+            .flatten()
+            .filter_map(|e| {
+                if e.file_type().ok().map(|t| t.is_dir()).unwrap_or(false) {
+                    Some(e.path())
+                } else {
+                    None
+                }
+            })
+            .collect();
+    }
     let conn = Connection::connect_to_env()
         .expect("could not connect to the Wayland compositor (is WAYLAND_DISPLAY set?)");
     let (globals, mut queue) =
