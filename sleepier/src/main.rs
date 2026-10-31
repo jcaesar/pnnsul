@@ -4,20 +4,19 @@ use wayland_client::{
     globals::{registry_queue_init, GlobalListContents},
     protocol::{wl_registry, wl_seat},
 };
-use wayland_client::backend::ReadEventsGuard;
 use wayland_protocols::ext::idle_notify::v1::client::{
     ext_idle_notification_v1::{self as notif, ExtIdleNotificationV1},
     ext_idle_notifier_v1::{self as notifier, ExtIdleNotifierV1},
 };
 
 const IDLE_TIMEOUT_SECS: u32 = 150;
-const SLEEP_THRESHOLD: f64 = IDLE_TIMEOUT_SECS as f64 / 6000.0;
 const DEBOUNCE: Duration = Duration::from_secs(240);
 
 #[derive(Default)]
 struct State {
     last_suspend: Option<Instant>,
     is_idle: bool,
+    idle_since: Option<Instant>,
     power_supply_paths: Vec<std::path::PathBuf>,
 }
 
@@ -43,9 +42,13 @@ impl Dispatch<ExtIdleNotificationV1, ()> for State {
         _qhandle: &QueueHandle<Self>,
     ) {
         match event {
-            notif::Event::Idled {} => state.is_idle = true,
+            notif::Event::Idled {} => {
+                state.is_idle = true;
+                state.idle_since = Some(Instant::now());
+            }
             notif::Event::Resumed {} => {
                 state.is_idle = false;
+                state.idle_since = None;
                 state.last_suspend = None;
             }
             _ => {}
@@ -109,8 +112,13 @@ fn on_idle(state: &mut State) {
         return;
     }
     let batt = battery_fraction(&state.power_supply_paths);
-    eprintln!("idle, batt={batt:.3} threshold={SLEEP_THRESHOLD:.3}");
-    if batt > SLEEP_THRESHOLD {
+    let idle_secs = state
+        .idle_since
+        .map(|t| t.elapsed().as_secs_f64())
+        .unwrap_or(0.0);
+    let threshold = idle_secs / 6000.0;
+    eprintln!("idle, batt={batt:.3} threshold={threshold:.3}");
+    if batt > threshold {
         return;
     }
     if state.last_suspend.is_some_and(|t| t.elapsed() < DEBOUNCE) {
@@ -165,7 +173,10 @@ fn main() {
     // The Idled event fires only once per idle period, but charging state
     // and battery can change while we're idle (e.g. plugged in and out),
     // so poll every 60s instead of reacting only to Idled/Resumed.
-    let poll_timeout_ms: libc::c_int = 60_000;
+    let poll_timeout = rustix::event::Timespec {
+        tv_sec: 60,
+        tv_nsec: 0,
+    };
     loop {
         queue
             .dispatch_pending(&mut state)
@@ -175,28 +186,27 @@ fn main() {
         let Some(guard) = queue.prepare_read() else {
             continue;
         };
-        let mut fds = [libc::pollfd {
-            fd: guard.connection_fd().as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        }];
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 1, poll_timeout_ms) };
+        let conn_fd = guard.connection_fd();
+        let mut fds = [rustix::event::PollFd::new(
+            &conn_fd,
+            rustix::event::PollFlags::IN,
+        )];
+        let rc = rustix::event::poll(&mut fds, Some(&poll_timeout));
         match rc {
-            0 => {
+            Ok(0) => {
                 // Timeout: no Wayland events, run the periodic idle check.
                 drop(guard);
                 if state.is_idle {
                     on_idle(&mut state);
                 }
             }
-            _ if rc > 0 => {
+            Ok(_) => {
                 guard
                     .read()
                     .map_err(|e| e.to_string())
                     .expect("failed to read from the Wayland socket");
             }
-            _ => {
-                let e = std::io::Error::last_os_error();
+            Err(e) => {
                 if e.kind() != std::io::ErrorKind::Interrupted {
                     eprintln!("poll failed: {e}");
                 }
