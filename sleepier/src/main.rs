@@ -20,17 +20,21 @@ struct Settings {
 }
 
 fn env_secs(name: &str, default: u64) -> u64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(default)
+    match std::env::var(name) {
+        Ok(v) => v.trim().parse().unwrap_or_else(|e| {
+            panic!("invalid {name}: {e:?} (expected a non-negative integer number of seconds)")
+        }),
+        Err(_) => default,
+    }
 }
 
 fn load_settings() -> Settings {
-    let threshold_divisor = std::env::var("SLEEPIER_THRESHOLD_DIVISOR")
-        .ok()
-        .and_then(|v| v.trim().parse::<f64>().ok())
-        .unwrap_or(6000.0);
+    let threshold_divisor = match std::env::var("SLEEPIER_THRESHOLD_DIVISOR") {
+        Ok(v) => v.trim().parse().unwrap_or_else(|e| {
+            panic!("invalid SLEEPIER_THRESHOLD_DIVISOR: {e:?} (expected a positive number)")
+        }),
+        Err(_) => 6000.0,
+    };
     Settings {
         idle_timeout: Duration::from_secs(env_secs("SLEEPIER_IDLE_TIMEOUT_SECS", 150)),
         debounce: Duration::from_secs(env_secs("SLEEPIER_DEBOUNCE_SECS", 240)),
@@ -110,10 +114,9 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
 
 fn is_charging(paths: &[std::path::PathBuf]) -> bool {
     for path in paths {
-        if fs::read_to_string(&path)
-            .map(|s| s.trim() == "1")
-            .unwrap_or(false)
-        {
+        let s = fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        if s.trim() == "1" {
             return true;
         }
     }
@@ -122,11 +125,13 @@ fn is_charging(paths: &[std::path::PathBuf]) -> bool {
 
 fn battery_fraction(paths: &[std::path::PathBuf]) -> f64 {
     for path in paths {
-        if let Ok(s) = fs::read_to_string(&path) {
-            if let Ok(pct) = s.trim().parse::<u8>() {
-                return (pct as f64) / 100.0;
-            }
-        }
+        let s = fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        let pct = s
+            .trim()
+            .parse::<u8>()
+            .unwrap_or_else(|e| panic!("failed to parse battery capacity in {}: {e}", path.display()));
+        return (pct as f64) / 100.0;
     }
     1.0
 }
