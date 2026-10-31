@@ -18,7 +18,6 @@ const DEBOUNCE: Duration = Duration::from_secs(240);
 #[derive(Default)]
 struct State {
     last_suspend: Option<Instant>,
-    is_idle: bool,
     idle_since: Option<Instant>,
     bat_paths: Vec<std::path::PathBuf>,
     ac_paths: Vec<std::path::PathBuf>,
@@ -47,11 +46,13 @@ impl Dispatch<ExtIdleNotificationV1, ()> for State {
     ) {
         match event {
             notif::Event::Idled {} => {
-                state.is_idle = true;
-                state.idle_since = Some(Instant::now());
+                let now = Instant::now();
+                let idle_since = now
+                    .checked_sub(Duration::from_secs(IDLE_TIMEOUT_SECS.into()))
+                    .unwrap_or(now);
+                state.idle_since = Some(idle_since);
             }
             notif::Event::Resumed {} => {
-                state.is_idle = false;
                 state.idle_since = None;
                 state.last_suspend = None;
             }
@@ -114,12 +115,12 @@ fn suspend() -> std::process::ExitStatus {
         .expect("systemctl suspend failed")
 }
 
-fn on_idle(state: &mut State) {
+fn idle_poll(state: &mut State) {
+    let Some(idle_since) = state.idle_since else {
+        return;
+    };
     let batt = battery_fraction(&state.bat_paths);
-    let idle_secs = state
-        .idle_since
-        .map(|t| t.elapsed().as_secs_f64())
-        .unwrap_or(0.0);
+    let idle_secs = idle_since.elapsed().as_secs_f64();
     let threshold = idle_secs / 6000.0;
     eprintln!("idle, batt={batt:.3} threshold={threshold:.3}");
     if batt > threshold {
@@ -203,9 +204,7 @@ fn main() {
             Ok(0) => {
                 // Timeout: no Wayland events, run the periodic idle check.
                 drop(guard);
-                if state.is_idle {
-                    on_idle(&mut state);
-                }
+                idle_poll(&mut state);
             }
             Ok(_) => {
                 guard
