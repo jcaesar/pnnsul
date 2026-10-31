@@ -127,10 +127,12 @@ fn battery_fraction(paths: &[std::path::PathBuf]) -> f64 {
     for path in paths {
         let s = fs::read_to_string(path)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
-        let pct = s
-            .trim()
-            .parse::<u8>()
-            .unwrap_or_else(|e| panic!("failed to parse battery capacity in {}: {e}", path.display()));
+        let pct = s.trim().parse::<u8>().unwrap_or_else(|e| {
+            panic!(
+                "failed to parse battery capacity in {}: {e}",
+                path.display()
+            )
+        });
         return (pct as f64) / 100.0;
     }
     1.0
@@ -158,7 +160,10 @@ fn idle_poll(state: &mut State, settings: &Settings) {
         eprintln!("charging; not suspending");
         return;
     }
-    if state.last_suspend.is_some_and(|t| t.elapsed() < settings.debounce) {
+    if state
+        .last_suspend
+        .is_some_and(|t| t.elapsed() < settings.debounce)
+    {
         eprintln!("within debounce window; not suspending");
         return;
     }
