@@ -135,7 +135,7 @@ fn battery_fraction(paths: &[std::path::PathBuf]) -> f64 {
         });
         return (pct as f64) / 100.0;
     }
-    1.0
+    panic!("no battery {paths:?}")
 }
 
 fn suspend() -> std::process::ExitStatus {
@@ -152,22 +152,19 @@ fn idle_poll(state: &mut State, settings: &Settings) {
     let batt = battery_fraction(&state.bat_paths);
     let idle_secs = idle_since.elapsed().as_secs_f64();
     let threshold = idle_secs / settings.threshold_divisor;
-    eprintln!("idle, batt={batt:.3} threshold={threshold:.3}");
     if batt > threshold {
         return;
     }
     if is_charging(&state.ac_paths) {
-        eprintln!("charging; not suspending");
         return;
     }
     if state
         .last_suspend
         .is_some_and(|t| t.elapsed() < settings.debounce)
     {
-        eprintln!("within debounce window; not suspending");
         return;
     }
-    eprintln!("suspending due to low battery and idle");
+    eprintln!("idle, batt={batt:.3} threshold={threshold:.3}");
     let status = suspend();
     if status.success() {
         state.last_suspend = Some(Instant::now());
@@ -183,7 +180,6 @@ fn main() {
     let power_supply = fs::read_dir("/sys/class/power_supply")
         .expect("Cannot enumerate power devices in /sys/class/power_supply")
         .flatten()
-        .filter(|e| e.file_type().ok().map(|t| t.is_dir()).unwrap_or(false))
         .map(|e| e.path());
     for p in power_supply {
         let ac = p.join("online");
