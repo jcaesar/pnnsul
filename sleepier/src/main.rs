@@ -1,5 +1,5 @@
 use std::{
-    fs,
+    fs, thread,
     time::{Duration, Instant},
 };
 use wayland_client::{
@@ -135,7 +135,7 @@ fn battery_fraction(paths: &[std::path::PathBuf]) -> f64 {
         });
         return (pct as f64) / 100.0;
     }
-    panic!("no battery {paths:?}")
+    panic!("no battery")
 }
 
 fn suspend() -> std::process::ExitStatus {
@@ -225,6 +225,8 @@ fn main() {
         queue.flush().expect("failed to flush the Wayland socket");
 
         let Some(guard) = queue.prepare_read() else {
+            eprintln!("prepare read failed");
+            thread::sleep(settings.poll_interval);
             continue;
         };
         let conn_fd = guard.connection_fd();
@@ -235,16 +237,14 @@ fn main() {
         let poll_timeout = state.idle_since.is_some().then_some(&poll_timeout);
         let rc = rustix::event::poll(&mut fds, poll_timeout);
         match rc {
-            Ok(0) => {
-                // Timeout: no Wayland events, run the periodic idle check.
-                drop(guard);
+            Ok(n) => {
+                if n > 0 {
+                    guard
+                        .read()
+                        .map_err(|e| e.to_string())
+                        .expect("failed to read from the Wayland socket");
+                }
                 idle_poll(&mut state, &settings);
-            }
-            Ok(_) => {
-                guard
-                    .read()
-                    .map_err(|e| e.to_string())
-                    .expect("failed to read from the Wayland socket");
             }
             Err(e) => {
                 if e.kind() != std::io::ErrorKind::Interrupted {
